@@ -642,4 +642,50 @@ TEST(Stack, TheReceiverAgentBurstsOnItsOwnPort)
     EXPECT_EQ(1u, receiver_seen->bursts);
 }
 
+// One `sendv` is a run of datagrams to the same next hop. The batch must make
+// one port burst and one neighbour resolution, not one of each per datagram:
+// the per-datagram path was 29% of the sender's core at 1500K.
+TEST(Stack, ABatchOfDatagramsIsOnePortBurst)
+{
+    Wire wire;
+    auto settings = params(OWN, MAC_A);
+    settings.static_neighbours.emplace_back(PEER, MAC_B);
+    const std::size_t frame_capacity = settings.mtu + axc::core::media::dpdk::frame::ETHERNET_HEADER_LENGTH;
+    auto rx = std::make_unique<FakePort>(wire.port(Side::a, MAC_A, frame_capacity));
+    auto sender_fake = std::make_unique<FakePort>(wire.port(Side::a, MAC_A, frame_capacity));
+    auto receiver_fake = std::make_unique<FakePort>(wire.port(Side::a, MAC_A, frame_capacity));
+    auto sender = std::make_unique<CountingTxPort>(*sender_fake);
+    auto receiver = std::make_unique<CountingTxPort>(*receiver_fake);
+    CountingTxPort* sender_seen = sender.get();
+    Stack a{settings, std::move(rx), std::move(sender), std::move(receiver)};
+
+    const auto binding = a.bind(OWN, 5000, std::nullopt, endpoint(OWN, 5000));
+    ASSERT_TRUE(binding.has_value());
+
+    const std::array<std::uint8_t, 4> first{1, 2, 3, 4};
+    const std::array<std::uint8_t, 3> second{5, 6, 7};
+    const std::array<std::uint8_t, 2> third{8, 9};
+    const std::span<const std::uint8_t> datagrams[]{first, second, third};
+
+    const auto sent = a.send_datagrams(*binding, endpoint(PEER, 5001), datagrams);
+    ASSERT_TRUE(sent.has_value());
+    EXPECT_EQ(3u, sent->datagrams);
+    EXPECT_EQ(9, sent->bytes);
+    EXPECT_EQ(1u, sender_seen->bursts) << "a sendv batch is one port burst";
+
+    // The wire still carries three frames, in the caller's order.
+    auto b = make_stack(wire, Side::b, params(PEER, MAC_B));
+    const auto binding_b = b->bind(PEER, 5001, std::nullopt, endpoint(PEER, 5001));
+    ASSERT_TRUE(binding_b.has_value());
+    EXPECT_EQ(3u, b->pump());
+
+    std::array<std::uint8_t, 64> received{};
+    EXPECT_EQ(4u, b->receive(*binding_b, received));
+    EXPECT_EQ(1u, received[0]);
+    EXPECT_EQ(3u, b->receive(*binding_b, received));
+    EXPECT_EQ(5u, received[0]);
+    EXPECT_EQ(2u, b->receive(*binding_b, received));
+    EXPECT_EQ(8u, received[0]);
+}
+
 }  // namespace
