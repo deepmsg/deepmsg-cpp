@@ -1,6 +1,7 @@
 #include "core/media/dpdk/stack/stack.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -81,6 +82,50 @@ std::pair<std::size_t, frame::TxOffloads> udp_fill(void* context, std::span<std:
     {
         return {0, frame::TxOffloads::none()};
     }
+    return *written;
+}
+
+/// The counter-argument of the reference C driver's `send_data`: `max_vlen` is
+/// the number of MTU datagrams one `sendv` carries
+/// (`aeron_network_publication.c:510`), and the binding flattens at most 16
+/// (`bindings.cpp`). A batch is bounded here as well so a direct caller cannot
+/// outrun the DPDK port's own 64-slot burst.
+constexpr std::size_t SEND_BATCH_MAX = 64;
+
+/// A run of datagrams to one destination. One neighbour resolution and one
+/// `TxPort::tx_burst` cover the whole run; the fill answers one datagram per
+/// port slot, in order.
+struct BatchUdpFill
+{
+    packet_io::TxPort* port;
+    const frame::Ipv4Write* writes;
+    ports::Binding binding;
+    ports::Ipv4Endpoint destination;
+    std::span<const std::span<const std::uint8_t>> datagrams;
+    std::size_t count;
+    std::size_t index;
+};
+
+std::pair<std::size_t, frame::TxOffloads> batch_udp_fill(void* context, std::span<std::uint8_t> buffer)
+{
+    auto& batch = *static_cast<BatchUdpFill*>(context);
+    if (batch.index >= batch.count)
+    {
+        return {0, frame::TxOffloads::none()};
+    }
+    const std::span<const std::uint8_t> payload = batch.datagrams[batch.index];
+    if (buffer.size() < frame::IPV4_UDP_HEADER_LENGTH + payload.size())
+    {
+        return {0, frame::TxOffloads::none()};
+    }
+    std::copy(payload.begin(), payload.end(), buffer.begin() + frame::IPV4_UDP_HEADER_LENGTH);
+    const frame::UdpWrite write{batch.writes[batch.index], batch.binding.port, batch.destination.port, payload.size()};
+    const auto written = frame::write_ipv4_udp(buffer, write, batch.port->checksums());
+    if (!written)
+    {
+        return {0, frame::TxOffloads::none()};
+    }
+    ++batch.index;
     return *written;
 }
 
@@ -344,28 +389,108 @@ std::expected<Stack::DatagramsSent, Error> Stack::send_datagrams(
 {
     packet_io::TxPort& port = TxRole::receiver == role ? *receiver_tx_ : *sender_tx_;
     DatagramsSent sent;
-    for (const auto datagram : datagrams)
+    if (datagrams.empty())
     {
-        const std::span<const std::uint8_t> parts[]{datagram};
-        const auto result = send_to(port, binding, destination, std::span<const std::span<const std::uint8_t>>{parts});
-        if (!result)
+        return sent;
+    }
+
+    // The same size gate `send_to` applies, asked once for the prefix that can
+    // travel. A datagram the port cannot carry stops the run where it is: what
+    // left before it stays counted, and the caller's position advances by
+    // those only (`aeron_network_publication.c:495-580`).
+    std::size_t count = 0;
+    for (; count < datagrams.size() && count < SEND_BATCH_MAX; ++count)
+    {
+        if (datagrams[count].size() > params_.largest_datagram())
         {
-            // A datagram that cannot travel at all is the caller's to hear
-            // about, but only while nothing has gone: once one has, the run is
-            // a short send and the reference answers with the count it took
-            // (`sendv` returns `num_sent`, `aeron_udp_channel_transport.c:728`).
-            if (0 == sent.datagrams)
+            break;
+        }
+    }
+    if (0 == count)
+    {
+        counters_.errors.fetch_add(1, std::memory_order_relaxed);
+        return std::unexpected(
+            make_error(ErrorCode::invalid_argument,
+                       "datagram is larger than the port allows: " + std::to_string(datagrams.front().size()) + " > " +
+                           std::to_string(params_.largest_datagram())));
+    }
+
+    // A datagram this stack addresses to its own address cannot travel on the
+    // wire; the port table decides who receives it. This stays a per-datagram
+    // loop because `deliver` copies into a transport ring rather than a port.
+    if (destination.address == params_.address)
+    {
+        const auto target = lookup(destination.address, destination.port, {params_.address, binding.port});
+        if (!target)
+        {
+            return sent;
+        }
+        for (std::size_t index = 0; index < count; ++index)
+        {
+            if (!deliver(*target, {params_.address, binding.port}, datagrams[index]))
             {
-                return std::unexpected(result.error());
+                break;
             }
-            break;
+            sent.datagrams += 1;
+            sent.bytes += static_cast<std::int64_t>(datagrams[index].size());
         }
-        if (0 == *result)
+        return sent;
+    }
+
+    const auto next = next_hop(destination.address);
+    if (!next)
+    {
+        counters_.arp_miss.fetch_add(1, std::memory_order_relaxed);
+        return sent;
+    }
+
+    // One resolution and at most one request for the whole run: every datagram
+    // in a `sendv` goes to the same next hop, so asking per datagram would only
+    // multiply the ARP traffic (`Stack::send_to` asked once per datagram).
+    const std::int64_t now = now_ns();
+    std::optional<Mac> hardware;
+    bool ask = false;
+    {
+        SpinGuard guard{neighbours_lock_};
+        hardware = neighbours_.resolve(*next, now);
+        if (!hardware)
         {
-            break;
+            ask = neighbours_.ask(*next, now);
         }
+    }
+
+    if (!hardware)
+    {
+        if (ask)
+        {
+            std::vector<std::uint8_t> scratch(params_.mtu);
+            if (const auto written = arp::write_request(scratch, params_, *next))
+            {
+                (void)send_frame(std::span<const std::uint8_t>{scratch}.first(*written), port);
+            }
+        }
+        counters_.arp_miss.fetch_add(1, std::memory_order_relaxed);
+        return sent;
+    }
+
+    std::array<frame::Ipv4Write, SEND_BATCH_MAX> writes{};
+    for (std::size_t index = 0; index < count; ++index)
+    {
+        writes[index] =
+            frame::Ipv4Write{*hardware, params_.mac, params_.address, destination.address, next_identification()};
+    }
+
+    BatchUdpFill fill_context{&port, writes.data(), binding, destination, datagrams, count, 0};
+    const packet_io::TxResult result = port.tx_burst(count, &batch_udp_fill, &fill_context);
+    if (0 == result.taken)
+    {
+        note_tx_result(result);
+        return sent;
+    }
+    for (std::size_t index = 0; index < result.taken && index < count; ++index)
+    {
         sent.datagrams += 1;
-        sent.bytes += static_cast<std::int64_t>(datagram.size());
+        sent.bytes += static_cast<std::int64_t>(datagrams[index].size());
     }
     return sent;
 }
