@@ -114,24 +114,27 @@ the byte-level contract is `docs/compat.md` §"DPDK media".
 | Path | Contents |
 |---|---|
 | `third_party/aeron` | the pinned upstream reference (gitlink `481d4271ad`), built through `add_subdirectory`; never patched |
-| `src/core` | agents, idle strategies, clocks, counters, collections, config, the embedded driver and the client ABI (`axc::core`) |
+| `src/core` | agents, idle strategies, clocks, counters, collections, config, io and trace, the embedded driver and the client ABI (`axc::core`) |
 | `src/core/media/dpdk` | the DPDK media (`axc::core::media::dpdk`), compiled only with `AXC_WITH_DPDK=ON` |
-| `src/sbe` | generated codec headers + the guarded decode entry point |
-| `src/archive/io` | segment writer and the `pread` / `mmap` readers |
-| `src/archive/server` | conductor, control/recording/replay/replication sessions, catalog and its index |
+| `src/sbe` | the codec build wiring (schemas → generated headers under `build/`) and the guarded decode entry point |
+| `src/archive/io` | segment writer, the synchronous writer and the `pread` / `mmap` readers |
+| `src/archive/server` | conductor, authenticator, control/recording/replay/replication sessions, recorder/replayer, catalog and its index |
 | `src/cluster/*` | `common`, `election`, `consensus` (CM), `service` (container), `client`, `backup` |
-| `apps/` | `deepmsg-archive-server`, `deepmsg-media-driver`, `deepmsg-cluster-node`, `deepmsg-consensus-module`, `deepmsg-clustered-service-container`, `deepmsg-cluster-backup`, sample services |
-| `tools/` | `cluster-tool` (18 commands), `archive-tool-ro`, `repo/` self-checks |
-| `test/` | `unit/` (gtest), `interop/` (reference Java/C peers), `golden/` (reference-written bytes), `alloc/`, `fuzz/` |
-| `bench/` | micro benchmarks, the `x-c` / `j-c` / `x-j` arms, the `dpdk-*` paddock |
+| `apps/` | `deepmsg-archive-server`, `deepmsg-media-driver`, `deepmsg-cluster-node`, `deepmsg-consensus-module`, `deepmsg-clustered-service-container`, `deepmsg-cluster-backup`, and the `basic-auction`, `echo` and `noop` services |
+| `tools/` | `cluster-tool` (18 commands), `archive-tool-ro`, and `repo/` self-checks (citations, dependencies, forbidden symbols, hot paths) |
+| `test/` | `unit/` (gtest), `interop/` (reference Java/C peers), `golden/` (reference-written bytes), `alloc/`, `fuzz/` (libFuzzer targets) |
+| `bench/` | the `cpp-arms` `x-c` / `j-c` / `x-j` arms, the `dpdk-e3`, `dpdk-p6`, `dpdk-t4` and `dpdk-t6` paddocks, and the micro benchmarks |
+| `scripts/` | the one gate (`check.sh`), the reference and SBE fetchers, schema verification and the fuzz runner |
 | `schemas/` | where the five SBE schemas come from and their sha256 (they are not copied in) |
 | `include/` | the exported C cluster-client ABI; the C++ business API is `src/cluster/service/clustered_service.h` |
-| `docs/` | `reference.md` (binary ↔ Java main), `compat.md` (byte contracts), `benchmarks.md`, `adr/` |
+| `docs/` | `reference.md` (binary ↔ Java main), `compat.md` (byte contracts), `upstream-1.54.2.md` (the 1.54.0 → 1.54.2 delta), `benchmarks.md`, `adr/` |
 | `cmake/` | options, warnings, target helpers, Aeron/SBE/sanitizer/PGO/DPDK wiring |
 
-`axc` is the internal source namespace (`axc::core`, `axc::core::media::dpdk`,
-…) and the prefix of the CMake options (`AXC_WITH_DPDK`, `AXC_SANITIZER`); the
-binaries and the user-facing vocabulary are `deepmsg-*`.
+`axc` is the namespace of the core, SBE and DPDK layers (`axc::core`,
+`axc::sbe`, `axc::core::media::dpdk`) and the prefix of the CMake options
+(`AXC_WITH_DPDK`, `AXC_SANITIZER`); the archive and cluster layers use
+`deepmsg::archive::…` and `deepmsg::cluster::…`, and the binaries and the
+user-facing vocabulary are `deepmsg-*`.
 
 Hot-path translation units are listed in `src/**/HOTPATH`; the audit fails the
 build if one of them references `operator new`, `pthread_mutex_lock`,
