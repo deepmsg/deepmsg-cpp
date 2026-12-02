@@ -53,11 +53,20 @@ The 1.54.2 cluster and media readings are in the
 repository: the [60 s UDP four-arm matrix](https://github.com/deepmsg/benchmarks/blob/deepmsg/bench/records/2026-12-01-60s/UDP-4ARM.md),
 the [60 s DPDK two-arm matrix](https://github.com/deepmsg/benchmarks/blob/deepmsg/bench/records/2026-12-01-60s/DPDK.md)
 and the [30 minute cpp DPDK soak](https://github.com/deepmsg/benchmarks/blob/deepmsg/bench/records/2026-12-01-60s/SOAK.md).
-The clean ceilings are Java 501K/600K/150K, Rust 2.8M/850K/200K and C++
-2.8M–3.0M/700K/200K msg/s at 32/288/1024 B; the DPDK pair reaches
-4M/1.2M/400K. The in-repo `docs/benchmarks.md` covers the archive and media
-micro-benchmarks; the four-arm cluster and DPDK matrices live in the external
-records.
+The 60 s clean ceilings, in msg/s:
+
+| arm | 32 B | 288 B | 1024 B |
+|---|---|---|---|
+| Java 1.54.2 (ref) | 501K | 600K | 150K |
+| Rust | 2.8M | 850K | 200K |
+| C++ main | 2.8M | 700K | 200K |
+| C++ patch | 3.0M | 700K | 200K |
+| DPDK C++ | 4M | 1.2M | 400K |
+| DPDK Rust | 4M | 1.2M | 400K |
+
+C++ patch is the raw `recvfrom`/`sendto` fork, not upstream. The in-repo
+`docs/benchmarks.md` covers the archive and media micro-benchmarks; the
+four-arm cluster and DPDK matrices live in the external records.
 
 ## Build
 
