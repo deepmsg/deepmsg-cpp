@@ -43,6 +43,7 @@
 #include <utility>
 #include <vector>
 
+#include <aeron_counters.h>
 #include <aeronc.h>
 #include <arpa/inet.h>
 
@@ -176,6 +177,7 @@ void on_fragment(void* clientd, const std::uint8_t* buffer, std::size_t length, 
 /// say this driver never opened the media.
 struct MediaCounters
 {
+    std::int64_t system_bytes_received{-1};          // system counter 1, `Bytes received`
     std::int64_t port_info{-1};                      // 75
     std::int64_t transports{0};                      // 76, one per transport
     std::int64_t transport_datagrams{0};             // the sum of those 76s
@@ -192,10 +194,17 @@ struct MediaCounters
     std::int64_t rx_receiver_discard{-1};            // 95
 };
 
-void collect_counter(std::int64_t value, std::int32_t /*id*/, std::int32_t type_id, const std::uint8_t* key,
+void collect_counter(std::int64_t value, std::int32_t id, std::int32_t type_id, const std::uint8_t* key,
                      std::size_t key_length, const char* /*label*/, std::size_t /*label_length*/, void* clientd)
 {
     auto* counters = static_cast<MediaCounters*>(clientd);
+    // The driver's own `Bytes received` is a system counter (type 0), not one
+    // of the media's 75-95; the DPDK binding used to leave it at zero.
+    if (0 == type_id && AERON_SYSTEM_COUNTER_ID_BYTES_RECEIVED == id)
+    {
+        counters->system_bytes_received = value;
+        return;
+    }
     namespace ids = axc::core::media::dpdk::counters;
     switch (type_id)
     {
@@ -266,17 +275,17 @@ void collect_counter(std::int64_t value, std::int32_t /*id*/, std::int32_t type_
 void print_counters(const char* name, const MediaCounters& established, const MediaCounters& final)
 {
     std::printf(
-        "T4 counters %s: port75=%lld transports76=%lld datagrams76=%lld nobufs77=%lld tx_eagain78=%lld "
+        "T4 counters %s: sys1=%lld port75=%lld transports76=%lld datagrams76=%lld nobufs77=%lld tx_eagain78=%lld "
         "error79=%lld packets82=%lld->%lld bytes83=%lld missed84=%lld arp_miss85=%lld->%lld checksum89=%lld "
         "mempool91=%lld rx_discard95=%lld\n",
-        name, static_cast<long long>(final.port_info), static_cast<long long>(final.transports),
-        static_cast<long long>(final.transport_datagrams), static_cast<long long>(final.nobufs),
-        static_cast<long long>(final.tx_eagain), static_cast<long long>(final.error),
-        static_cast<long long>(established.packets), static_cast<long long>(final.packets),
-        static_cast<long long>(final.bytes), static_cast<long long>(final.missed),
-        static_cast<long long>(established.arp_miss), static_cast<long long>(final.arp_miss),
-        static_cast<long long>(final.checksum_failure), static_cast<long long>(final.mempool_available),
-        static_cast<long long>(final.rx_receiver_discard));
+        name, static_cast<long long>(final.system_bytes_received), static_cast<long long>(final.port_info),
+        static_cast<long long>(final.transports), static_cast<long long>(final.transport_datagrams),
+        static_cast<long long>(final.nobufs), static_cast<long long>(final.tx_eagain),
+        static_cast<long long>(final.error), static_cast<long long>(established.packets),
+        static_cast<long long>(final.packets), static_cast<long long>(final.bytes),
+        static_cast<long long>(final.missed), static_cast<long long>(established.arp_miss),
+        static_cast<long long>(final.arp_miss), static_cast<long long>(final.checksum_failure),
+        static_cast<long long>(final.mempool_available), static_cast<long long>(final.rx_receiver_discard));
 }
 
 /// Both clients are driven together: an unpolled client is reaped by its
@@ -756,6 +765,16 @@ TEST(DpdkTwoDrivers, AMessageCrossesBetweenTwoOfOurDrivers)
     EXPECT_GT(a_final.packets, a_established.packets) << "driver A's port counter did not move after the first arm";
     EXPECT_GT(b_final.packets, b_established.packets) << "driver B's port counter did not move after the first arm";
 
+    // The driver's own `Bytes received` (system counter 1) is what the DPDK
+    // binding used to leave at zero while `rcv-pos` advanced. Each driver
+    // received two arms of `count` 64-byte messages; the counter counts the
+    // datagram payloads, so the message bytes are a lower bound.
+    const auto expected_rx = static_cast<std::int64_t>(count) * static_cast<std::int64_t>(MESSAGE_LENGTH);
+    EXPECT_GE(a_final.system_bytes_received, expected_rx)
+        << "driver A's system `Bytes received` (1) did not count the media's payload";
+    EXPECT_GE(b_final.system_bytes_received, expected_rx)
+        << "driver B's system `Bytes received` (1) did not count the media's payload";
+
     // A6: nothing was lost, refused or invented, and the neighbour was resolved
     // once rather than per frame.
     EXPECT_EQ(0, a_final.error) << "`dpdk error` on A (79)";
@@ -772,6 +791,90 @@ TEST(DpdkTwoDrivers, AMessageCrossesBetweenTwoOfOurDrivers)
     EXPECT_EQ(0, b_final.tx_eagain) << "`dpdk tx eagain` on B (78)";
     EXPECT_EQ(a_established.arp_miss, a_final.arp_miss) << "A re-resolved the neighbour during the run (85)";
     EXPECT_EQ(b_established.arp_miss, b_final.arp_miss) << "B re-resolved the neighbour during the run (85)";
+}
+
+// A focused reading for the DPDK binding's own byte accounting. The full T4
+// exercise above also carries the assertion, but its third arm has a separate
+// environment-dependent connection failure; this case keeps the `Bytes
+// received` criterion (system counter 1) runnable on its own. Before the fix
+// the counter stayed at zero while `transport_datagrams` (76) and the port's
+// `bytes` (83) moved.
+TEST(DpdkTwoDrivers, TheDriverCountsTheBytesItReceives)
+{
+    const auto pair = bench_pair();
+    if (!pair)
+    {
+        GTEST_SKIP() << "set AXC_DPDK_BENCH_PCI/LOCAL and AXC_DPDK_BENCH_PEER_PCI/PEER_LOCAL";
+    }
+    const std::string driver_binary = AXC_MEDIA_DRIVER_BIN;
+    if (driver_binary.empty() || !std::filesystem::exists(driver_binary))
+    {
+        GTEST_SKIP() << "no media driver binary at AXC_MEDIA_DRIVER_BIN (" << driver_binary << ")";
+    }
+    if (std::string::npos == pair->a_address.find('/') || std::string::npos == pair->b_address.find('/'))
+    {
+        GTEST_SKIP() << "both addresses must carry their prefix (10.10.0.1/24)";
+    }
+
+    std::string failure;
+    ASSERT_TRUE(port_has_no_kernel_interface(pair->a_pci, failure)) << failure;
+    ASSERT_TRUE(port_has_no_kernel_interface(pair->b_pci, failure)) << failure;
+
+    const auto root = make_temp_root();
+    ASSERT_TRUE(root.has_value()) << "cannot create a temp root";
+    const std::string directory_a = *root + "/counter-a";
+    const std::string directory_b = *root + "/counter-b";
+    const char* cpuset_a = std::getenv("AXC_DPDK_T4_CPUSET_A");
+    const char* cpuset_b = std::getenv("AXC_DPDK_T4_CPUSET_B");
+
+    auto driver_a =
+        start_driver(nullptr == cpuset_a ? "0-2" : cpuset_a, pair->a_pci, pair->a_address, directory_a, failure);
+    ASSERT_TRUE(driver_a.has_value()) << failure;
+    auto driver_b =
+        start_driver(nullptr == cpuset_b ? "3-5" : cpuset_b, pair->b_pci, pair->b_address, directory_b, failure);
+    ASSERT_TRUE(driver_b.has_value()) << failure;
+    ASSERT_TRUE(wait_for_driver(*driver_a, failure)) << failure;
+    ASSERT_TRUE(wait_for_driver(*driver_b, failure)) << failure;
+
+    auto client_a = connect_client(driver_a->aeron_dir, failure);
+    ASSERT_TRUE(client_a.has_value()) << failure;
+    auto client_b = connect_client(driver_b->aeron_dir, failure);
+    ASSERT_TRUE(client_b.has_value()) << failure;
+
+    const auto count = static_cast<std::size_t>(message_count());
+    std::vector<Message> a_to_b(count);
+    for (std::size_t index = 0; index < count; ++index)
+    {
+        fill(a_to_b[index], index);
+    }
+
+    // A port of its own, so this case cannot collide with the full T4 arms.
+    constexpr std::uint16_t COUNTER_PORT = 24710;
+    auto subscription_b = add_with_deadline<SubPtr>(
+        *client_b, *client_a,
+        [&]() { return client_b->add_subscription(endpoint(pair->b_address, COUNTER_PORT), STREAM_A_TO_B); },
+        "subscription on B (counter)", failure);
+    ASSERT_TRUE(subscription_b.has_value()) << failure;
+    auto publication_a = add_with_deadline<PubPtr>(
+        *client_a, *client_b,
+        [&]() { return client_a->add_publication(endpoint(pair->b_address, COUNTER_PORT), STREAM_A_TO_B); },
+        "publication on A (counter)", failure);
+    ASSERT_TRUE(publication_a.has_value()) << failure;
+    ASSERT_TRUE(wait_connected(*client_a, *client_b, publication_a->get(), failure)) << failure;
+    ASSERT_TRUE(offer_all(*client_a, *client_b, publication_a->get(), a_to_b, failure)) << failure;
+
+    Collected received_b;
+    ASSERT_TRUE(drain(*client_b, *client_a, subscription_b->get(), received_b, a_to_b.size(), failure)) << failure;
+    expect_messages(a_to_b, received_b);
+
+    settle(*client_a, *client_b, SETTLE_MILLISECONDS);
+    const MediaCounters b_final = read_counters(*client_b);
+    print_counters("counter-B", b_final, b_final);
+
+    const auto expected_rx = static_cast<std::int64_t>(count) * static_cast<std::int64_t>(MESSAGE_LENGTH);
+    EXPECT_GE(b_final.system_bytes_received, expected_rx)
+        << "driver B's system `Bytes received` (1) did not count the media's payload";
+    EXPECT_GT(b_final.transport_datagrams, 0) << "no datagram reached driver B over the media";
 }
 
 #endif

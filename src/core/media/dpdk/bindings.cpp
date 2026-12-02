@@ -603,6 +603,13 @@ extern "C" int dpdk_poller_poll(aeron_udp_transport_poller_t* poller, struct mms
 
     auto* state = static_cast<PollerState*>(poller->bindings_clientd);
     std::size_t work = 0;
+    // The reference's UDP receive path adds every datagram's `msg_len` to the
+    // receiver's byte count (`media/aeron_udp_channel_transport.c:533,594`).
+    // The DPDK path took the frame but never wrote the out-param, so the
+    // driver's system counter 1 ("Bytes received") stayed 0 while
+    // `rcv-pos` advanced by hundreds of gigabytes. Accumulate in a local and
+    // pay one store per poll pass, not one atomic per datagram.
+    std::int64_t bytes_received = 0;
 
     if (state->receiver)
     {
@@ -636,6 +643,7 @@ extern "C" int dpdk_poller_poll(aeron_udp_transport_poller_t* poller, struct mms
             {
                 break;
             }
+            bytes_received += static_cast<std::int64_t>(length);
             struct sockaddr_storage address{};
             auto* sin = reinterpret_cast<struct sockaddr_in*>(&address);
             sin->sin_family = AF_INET;
@@ -651,6 +659,10 @@ extern "C" int dpdk_poller_poll(aeron_udp_transport_poller_t* poller, struct mms
             }
             ++work;
         }
+    }
+    if (nullptr != bytes_rcved)
+    {
+        *bytes_rcved += bytes_received;
     }
 
     // The reference poller is called only when something in it is not on the
