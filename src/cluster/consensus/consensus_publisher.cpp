@@ -134,12 +134,24 @@ bool ConsensusPublisher::offer(std::int32_t member_id, std::span<const std::uint
     {
         return false;
     }
-    const std::int64_t result =
-        aeron_publication_offer(it->second.get(), message.data(), message.size(), nullptr, nullptr);
-    if (result <= 0)
+    // `sendPublication` / `checkResult` (`ConsensusPublisher.java:620-650`):
+    // retry the transient results; only closed / max-position is fatal, and
+    // the bool API cannot surface it here (the election treats false as "not
+    // sent" and retries or moves on).
+    for (int attempt = 0; attempt < SEND_ATTEMPTS; ++attempt)
     {
+        const std::int64_t result =
+            aeron_publication_offer(it->second.get(), message.data(), message.size(), nullptr, nullptr);
+        if (result > 0)
+        {
+            return true;
+        }
+        if (AERON_PUBLICATION_CLOSED == result || AERON_PUBLICATION_MAX_POSITION_EXCEEDED == result)
+        {
+            return false;
+        }
     }
-    return result > 0;
+    return false;
 }
 
 void ConsensusPublisher::canvass_position(std::int32_t member_id, std::int64_t log_leadership_term_id,
@@ -161,15 +173,15 @@ bool ConsensusPublisher::request_vote(std::int32_t member_id, std::int64_t log_l
                                       std::int64_t log_position, std::int64_t candidate_term_id,
                                       std::int32_t candidate_member_id)
 {
-    return send<codecs::RequestVote>(member_id,
-                                     [&](codecs::RequestVote& encoder)
-                                     {
-                                         encoder.logLeadershipTermId(log_leadership_term_id)
-                                             .logPosition(log_position)
-                                             .candidateTermId(candidate_term_id)
-                                             .candidateMemberId(candidate_member_id)
-                                             .protocolVersion(CLUSTER_PROTOCOL_SEMANTIC_VERSION);
-                                     });
+    return SendResult::sent == send<codecs::RequestVote>(member_id,
+                                                         [&](codecs::RequestVote& encoder)
+                                                         {
+                                                             encoder.logLeadershipTermId(log_leadership_term_id)
+                                                                 .logPosition(log_position)
+                                                                 .candidateTermId(candidate_term_id)
+                                                                 .candidateMemberId(candidate_member_id)
+                                                                 .protocolVersion(CLUSTER_PROTOCOL_SEMANTIC_VERSION);
+                                                         });
 }
 
 void ConsensusPublisher::place_vote(std::int32_t member_id, std::int64_t candidate_term_id,
@@ -221,14 +233,14 @@ void ConsensusPublisher::new_leadership_term(std::int32_t member_id, std::int64_
 bool ConsensusPublisher::append_position(std::int32_t member_id, std::int64_t leadership_term_id,
                                          std::int64_t log_position, std::int32_t follower_member_id, std::int16_t flags)
 {
-    return send<codecs::AppendPosition>(member_id,
-                                        [&](codecs::AppendPosition& encoder)
-                                        {
-                                            encoder.leadershipTermId(leadership_term_id)
-                                                .logPosition(log_position)
-                                                .followerMemberId(follower_member_id)
-                                                .flags(static_cast<std::uint8_t>(flags));
-                                        });
+    return SendResult::sent == send<codecs::AppendPosition>(member_id,
+                                                            [&](codecs::AppendPosition& encoder)
+                                                            {
+                                                                encoder.leadershipTermId(leadership_term_id)
+                                                                    .logPosition(log_position)
+                                                                    .followerMemberId(follower_member_id)
+                                                                    .flags(static_cast<std::uint8_t>(flags));
+                                                            });
 }
 
 bool ConsensusPublisher::catchup_position(std::int32_t member_id, std::int64_t leadership_term_id,
@@ -303,13 +315,22 @@ bool ConsensusPublisher::challenge_response(std::int32_t member_id, std::int64_t
 bool ConsensusPublisher::stop_catchup(std::int32_t member_id, std::int64_t leadership_term_id,
                                       std::int32_t follower_member_id)
 {
-    return send<codecs::StopCatchup>(
-        member_id, [&](codecs::StopCatchup& encoder)
-        { encoder.leadershipTermId(leadership_term_id).followerMemberId(follower_member_id); });
+    return SendResult::sent ==
+           send<codecs::StopCatchup>(
+               member_id, [&](codecs::StopCatchup& encoder)
+               { encoder.leadershipTermId(leadership_term_id).followerMemberId(follower_member_id); });
 }
 
 bool ConsensusPublisher::commit_position(std::int32_t member_id, std::int64_t leadership_term_id,
                                          std::int64_t log_position, std::int32_t leader_member_id)
+{
+    return SendResult::sent == commit_position_result(member_id, leadership_term_id, log_position, leader_member_id);
+}
+
+ConsensusPublisher::SendResult ConsensusPublisher::commit_position_result(std::int32_t member_id,
+                                                                          std::int64_t leadership_term_id,
+                                                                          std::int64_t log_position,
+                                                                          std::int32_t leader_member_id)
 {
     return send<codecs::CommitPosition>(
         member_id, [&](codecs::CommitPosition& encoder)
@@ -319,17 +340,18 @@ bool ConsensusPublisher::commit_position(std::int32_t member_id, std::int64_t le
 bool ConsensusPublisher::termination_position(std::int32_t member_id, std::int64_t leadership_term_id,
                                               std::int64_t log_position)
 {
-    return send<codecs::TerminationPosition>(
-        member_id, [&](codecs::TerminationPosition& encoder)
-        { encoder.leadershipTermId(leadership_term_id).logPosition(log_position); });
+    return SendResult::sent == send<codecs::TerminationPosition>(
+                                   member_id, [&](codecs::TerminationPosition& encoder)
+                                   { encoder.leadershipTermId(leadership_term_id).logPosition(log_position); });
 }
 
 bool ConsensusPublisher::termination_ack(std::int32_t member_id, std::int64_t leadership_term_id,
                                          std::int64_t log_position, std::int32_t member_id_ack)
 {
-    return send<codecs::TerminationAck>(
-        member_id, [&](codecs::TerminationAck& encoder)
-        { encoder.leadershipTermId(leadership_term_id).logPosition(log_position).memberId(member_id_ack); });
+    return SendResult::sent ==
+           send<codecs::TerminationAck>(
+               member_id, [&](codecs::TerminationAck& encoder)
+               { encoder.leadershipTermId(leadership_term_id).logPosition(log_position).memberId(member_id_ack); });
 }
 
 }  // namespace deepmsg::cluster::consensus

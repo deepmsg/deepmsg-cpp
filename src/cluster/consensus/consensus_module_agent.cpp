@@ -1254,10 +1254,18 @@ int ConsensusModuleAgent::update_leader_position(std::int64_t now_ns) noexcept
             {
                 if (member.id != config_.member_id)
                 {
-                    if (!consensus_publisher_->commit_position(member.id, leadership_term_id_, commit,
-                                                               config_.member_id))
+                    // `ConsensusModuleAgent.publishCommitPosition:2940-2949`: the
+                    // reference retries a transient claim (`SEND_ATTEMPTS`) and
+                    // then drops it; only a closed / max-position publication is
+                    // exceptional. Counting a back-pressured commit position as a
+                    // cluster error turned one dropped heartbeat into ~500
+                    // "Cluster Errors" per second on the 64k consensus channel.
+                    const auto published = consensus_publisher_->commit_position_result(member.id, leadership_term_id_,
+                                                                                        commit, config_.member_id);
+                    if (ConsensusPublisher::SendResult::fatal == published)
                     {
-                        report(make_error(ErrorCode::no_capacity, "failed to publish commit position"));
+                        report(make_error(ErrorCode::internal_error,
+                                          "consensus publication closed while publishing commit position"));
                     }
                 }
             }
@@ -2683,8 +2691,13 @@ std::expected<void, Error> ConsensusModuleAgent::publish_commit_position(std::in
     {
         for (const common::ClusterMember& member : active_members_)
         {
-            (void)consensus_publisher_->commit_position(member.id, leadership_term_id, commit_position,
-                                                        config_.member_id);
+            const auto published = consensus_publisher_->commit_position_result(member.id, leadership_term_id,
+                                                                                commit_position, config_.member_id);
+            if (ConsensusPublisher::SendResult::fatal == published)
+            {
+                return std::unexpected(make_error(ErrorCode::internal_error,
+                                                  "consensus publication closed while publishing commit position"));
+            }
         }
     }
     return {};
