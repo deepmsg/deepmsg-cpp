@@ -76,6 +76,11 @@ constexpr int ROUNDS = 9;
     return ROUNDS;
 }
 inline constexpr std::int64_t ECHO_MESSAGES = 100;
+/// The second batch runs with quorum-only membership, so the leader keeps
+/// publishing commit positions to the dead follower. 2,000 commit positions
+/// fill the benchmark's 64k consensus term buffer, which is the transient
+/// claim failure the leader must not count as a `Cluster Errors`.
+inline constexpr std::int64_t ECHO_MESSAGES_AFTER_LOSS = 2000;
 
 [[nodiscard]] inline std::string aeron_jar()
 {
@@ -1209,9 +1214,10 @@ protected:
         kill_hard(nodes_[follower]);
         node_clients_[follower].reset();
 
-        const auto during = run_echo(round, ECHO_MESSAGES, std::chrono::seconds(60));
+        const auto during = run_echo(round, ECHO_MESSAGES_AFTER_LOSS, std::chrono::seconds(60));
         ASSERT_EQ(0, during.exit_code) << during.output;
-        ASSERT_NE(std::string::npos, during.output.find("RECEIVED " + std::to_string(ECHO_MESSAGES))) << during.output;
+        ASSERT_NE(std::string::npos, during.output.find("RECEIVED " + std::to_string(ECHO_MESSAGES_AFTER_LOSS)))
+            << during.output;
 
         const auto commit_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
         bool advanced = false;
@@ -1226,8 +1232,8 @@ protected:
         }
         ASSERT_TRUE(advanced) << "round " << round << ": the leader stopped committing after the follower died";
 
-        EXPECT_EQ(0, node_counter(0, deepmsg::cluster::common::CLUSTER_CONSENSUS_MODULE_ERROR_COUNT_TYPE_ID))
-            << "round " << round << ": node 0 reported an error" << node_log(round, 0);
+        EXPECT_EQ(0, node_counter(leader, deepmsg::cluster::common::CLUSTER_CONSENSUS_MODULE_ERROR_COUNT_TYPE_ID))
+            << "round " << round << ": the leader (" << leader << ") reported an error" << node_log(round, leader);
 
         // C6a stops here: a restarted follower must rejoin through a leader
         // change (C6b); this card judges that a follower's loss does not stop

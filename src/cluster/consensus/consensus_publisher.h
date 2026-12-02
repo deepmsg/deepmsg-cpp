@@ -34,6 +34,22 @@ using axc::core::Error;
 class ConsensusPublisher final : public election::ConsensusSender
 {
 public:
+    /// `SEND_ATTEMPTS` (`ConsensusPublisher.java:31`): a transient publication
+    /// result (`NOT_CONNECTED`, `BACK_PRESSURED`, `ADMIN_ACTION`) is retried
+    /// this many times and then dropped, exactly as the reference does.
+    static constexpr int SEND_ATTEMPTS = 3;
+
+    /// The three outcomes the reference distinguishes: `tryClaim`/`offer`
+    /// succeeded, failed transiently after `SEND_ATTEMPTS`, or reported a
+    /// publication that is closed / past its maximum position (the only two
+    /// results `checkResult` turns into a `ClusterException`).
+    enum class SendResult
+    {
+        sent,
+        transient,
+        fatal
+    };
+
     /// `control_endpoint` is this member's consensus endpoint:
     /// `ClusterMember.setControlEndpoint` binds it with port 0 on every
     /// publication when `enable_control` is set.
@@ -101,6 +117,11 @@ public:
 
     [[nodiscard]] bool commit_position(std::int32_t member_id, std::int64_t leadership_term_id,
                                        std::int64_t log_position, std::int32_t leader_member_id);
+    /// `commitPosition` with the reference's failure distinction kept for the
+    /// caller: `transient` is dropped (a later commit/heartbeat republishes),
+    /// `fatal` is the closed / max-position case the reference throws on.
+    [[nodiscard]] SendResult commit_position_result(std::int32_t member_id, std::int64_t leadership_term_id,
+                                                    std::int64_t log_position, std::int32_t leader_member_id);
     [[nodiscard]] bool termination_position(std::int32_t member_id, std::int64_t leadership_term_id,
                                             std::int64_t log_position);
     [[nodiscard]] bool termination_ack(std::int32_t member_id, std::int64_t leadership_term_id,
@@ -115,24 +136,35 @@ private:
     /// The steady-state sends (`append_position`, `commit_position`, the votes)
     /// must not allocate, and claiming is what the zero-allocation gate sees.
     template <class Encoder, class Fill>
-    bool send(std::int32_t member_id, Fill&& fill) const
+    SendResult send(std::int32_t member_id, Fill&& fill) const
     {
         const auto it = publications_.find(member_id);
         if (publications_.end() == it)
         {
-            return false;
+            // `ConsensusPublisher.commitPosition:277-280`: no publication, return.
+            return SendResult::transient;
         }
         constexpr std::size_t LENGTH = common::MESSAGE_HEADER_LENGTH + Encoder::SBE_BLOCK_LENGTH;
-        aeron_buffer_claim_t claim{};
-        if (aeron_publication_try_claim(it->second.get(), LENGTH, &claim) <= 0)
+        for (int attempt = 0; attempt < SEND_ATTEMPTS; ++attempt)
         {
-            return false;
+            aeron_buffer_claim_t claim{};
+            const std::int64_t result = aeron_publication_try_claim(it->second.get(), LENGTH, &claim);
+            if (result > 0)
+            {
+                Encoder encoder;
+                encoder.wrapAndApplyHeader(reinterpret_cast<char*>(claim.data), 0, claim.length);
+                fill(encoder);
+                aeron_buffer_claim_commit(&claim);
+                return SendResult::sent;
+            }
+            // `checkResult` (`ConsensusPublisher.java:620-631`) throws only on
+            // these two; the transient results are retried and then dropped.
+            if (AERON_PUBLICATION_CLOSED == result || AERON_PUBLICATION_MAX_POSITION_EXCEEDED == result)
+            {
+                return SendResult::fatal;
+            }
         }
-        Encoder encoder;
-        encoder.wrapAndApplyHeader(reinterpret_cast<char*>(claim.data), 0, claim.length);
-        fill(encoder);
-        aeron_buffer_claim_commit(&claim);
-        return true;
+        return SendResult::transient;
     }
 
     axc::core::DeepmsgClient* client_;
