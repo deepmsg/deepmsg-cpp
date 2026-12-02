@@ -3,37 +3,54 @@
 C++23 reimplementation of the Aeron **archive server** and **cluster** on top of
 the official Aeron C client, C media driver and C archive client. The reference
 is Aeron **1.54.2**, pinned as the submodule gitlink `481d4271ad`
-(`third_party/aeron`, our fork `github.com/deepmsg/aeron`).
+(`third_party/aeron`). That commit is an unmodified upstream tree; our fork
+`github.com/deepmsg/aeron` is where the test and experiment branches live, not
+the pin.
 
 Goals, in two separate judgments:
 
 - **Interchangeable** — wire bytes, disk bytes, counter type ids/key layouts and
-  configuration names follow the reference; acceptance lines XA-0…XA-5 (archive)
-  and XC-0…XC-7 (cluster) each pair with an oracle we did not write.
+  configuration names follow the reference; the archive (`XA-0…XA-5`) and
+  cluster (`XC-0…XC-7`) acceptance lines each pair with an oracle we did not
+  write: unmodified reference Java/C peers and goldens the reference wrote
+  (`test/interop/`, `docs/compat.md`).
 - **Fast** — only where the design points say so, always pre-registered and
-  measured as `X-C / J-C` (same driver, same client, same machine).
+  measured head to head as `x-c / j-c`: this build's archive against the
+  reference's, on the same C driver, client and machine.
 
 ## Benchmarks
 
-The 1.54.2 cluster and media readings are in the
-[`deepmsg/benchmarks`](https://github.com/deepmsg/benchmarks/tree/deepmsg/bench)
-repository: the [60 s UDP four-arm matrix](https://github.com/deepmsg/benchmarks/blob/deepmsg/bench/records/2026-12-01-60s/UDP-4ARM.md),
+These are 1.54.2 end-to-end cluster readings: three cluster members and one
+client on four `ecs.c9i.8xlarge` Spot machines, each member archiving to an
+XFS data disk, 60 s per cell and two rounds. The client is the reference's Java
+load harness in every arm, and only the members' implementation changes. The
+full records are in
+[`deepmsg/benchmarks`](https://github.com/deepmsg/benchmarks/tree/deepmsg/bench):
+the [60 s UDP four-arm matrix](https://github.com/deepmsg/benchmarks/blob/deepmsg/bench/records/2026-12-01-60s/UDP-4ARM.md),
 the [60 s DPDK two-arm matrix](https://github.com/deepmsg/benchmarks/blob/deepmsg/bench/records/2026-12-01-60s/DPDK.md)
-and the [30 minute cpp DPDK soak](https://github.com/deepmsg/benchmarks/blob/deepmsg/bench/records/2026-12-01-60s/SOAK.md).
-The 60 s clean ceilings, in msg/s:
+and the [30 minute C++ DPDK soak](https://github.com/deepmsg/benchmarks/blob/deepmsg/bench/records/2026-12-01-60s/SOAK.md).
+
+The 60 s clean ceilings — both rounds booked with `warnings=0`, no NAKs and no
+back-pressure — in msg/s:
 
 | arm | 32 B | 288 B | 1024 B |
 |---|---|---|---|
 | Java 1.54.2 (ref) | 501K | 600K | 150K |
-| Rust | 2.8M | 850K | 200K |
+| [Rust (`deepmsg`)](https://github.com/deepmsg/deepmsg) | 2.8M | 850K | 200K |
 | C++ main | 2.8M | 700K | 200K |
 | C++ patch | 3.0M | 700K | 200K |
 | DPDK C++ | 4M | 1.2M | 400K |
 | DPDK Rust | 4M | 1.2M | 400K |
 
-C++ patch is the raw `recvfrom`/`sendto` fork, not upstream. The in-repo
-`docs/benchmarks.md` covers the archive and media micro-benchmarks; the
-four-arm cluster and DPDK matrices live in the external records.
+The 30 minute soak ran 288 B at 600K msg/s: 1.08B messages, 380.4 GB recorded
+per member, p50 102.1 µs and p99 175.9 µs, zero NAKs, no leader change and RSS
+flat at 809 MB. `C++ main` builds against the unmodified Aeron 1.54.2 C driver;
+`C++ patch` is the same build against the fork's single-datagram experiment
+branch, which calls `recvfrom`/`sendto` through a direct `syscall` instruction
+instead of glibc's cancellation-point wrappers. It is a comparison arm, not the
+product path. The in-repo `docs/benchmarks.md` covers the archive and media
+micro-benchmarks; the four-arm cluster and DPDK matrices live in the external
+records.
 
 ## Build
 
@@ -96,7 +113,7 @@ the byte-level contract is `docs/compat.md` §"DPDK media".
 
 | Path | Contents |
 |---|---|
-| `third_party/aeron` | the pinned reference, built through `add_subdirectory`; never patched |
+| `third_party/aeron` | the pinned upstream reference (gitlink `481d4271ad`), built through `add_subdirectory`; never patched |
 | `src/core` | agents, idle strategies, clocks, counters, collections, config, the embedded driver and the client ABI (`axc::core`) |
 | `src/core/media/dpdk` | the DPDK media (`axc::core::media::dpdk`), compiled only with `AXC_WITH_DPDK=ON` |
 | `src/sbe` | generated codec headers + the guarded decode entry point |
@@ -112,10 +129,16 @@ the byte-level contract is `docs/compat.md` §"DPDK media".
 | `docs/` | `reference.md` (binary ↔ Java main), `compat.md` (byte contracts), `benchmarks.md`, `adr/` |
 | `cmake/` | options, warnings, target helpers, Aeron/SBE/sanitizer/PGO/DPDK wiring |
 
+`axc` is the internal source namespace (`axc::core`, `axc::core::media::dpdk`,
+…) and the prefix of the CMake options (`AXC_WITH_DPDK`, `AXC_SANITIZER`); the
+binaries and the user-facing vocabulary are `deepmsg-*`.
+
 Hot-path translation units are listed in `src/**/HOTPATH`; the audit fails the
 build if one of them references `operator new`, `pthread_mutex_lock`,
 `__cxa_allocate_exception` or `aeron_counters_reader_foreach_*`.
 
 ## License
 
-Apache-2.0. Sources are transcribed from Aeron 1.54.2; see `NOTICE`.
+Apache-2.0. The archive server and cluster are C++23 ports of Aeron 1.54.2;
+the DPDK media is ours. Protocol and state-machine behaviour are derived from
+the reference — see `NOTICE`.
