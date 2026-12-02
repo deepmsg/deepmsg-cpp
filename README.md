@@ -46,6 +46,19 @@ the dependency-direction and forbidden-symbol checks. Java interop cases
 The plan, work packages and delivery records live **outside** this repository in
 `/home/gavin/trader/analysis/cpp/` (same rule as the Rust track).
 
+## Benchmarks
+
+The 1.54.2 cluster and media readings are in the
+[`deepmsg/benchmarks`](https://github.com/deepmsg/benchmarks/tree/deepmsg/bench)
+repository: the [60 s UDP four-arm matrix](https://github.com/deepmsg/benchmarks/blob/deepmsg/bench/records/2026-12-01-60s/UDP-4ARM.md),
+the [60 s DPDK two-arm matrix](https://github.com/deepmsg/benchmarks/blob/deepmsg/bench/records/2026-12-01-60s/DPDK.md)
+and the [30 minute cpp DPDK soak](https://github.com/deepmsg/benchmarks/blob/deepmsg/bench/records/2026-12-01-60s/SOAK.md).
+The clean ceilings are Java 501K/600K/150K, Rust 2.8M/850K/200K and C++
+2.8M–3.0M/700K/200K msg/s at 32/288/1024 B; the DPDK pair reaches
+4M/1.2M/400K. The in-repo `docs/benchmarks.md` covers the archive and media
+micro-benchmarks; the four-arm cluster and DPDK matrices live in the external
+records.
+
 ## Build
 
 Prerequisites: **CMake ≥ 3.30** (Aeron 1.54.2 requires it), JDK 21, gcc 13.3 for
