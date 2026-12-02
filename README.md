@@ -13,39 +13,6 @@ Goals, in two separate judgments:
 - **Fast** — only where the design points say so, always pre-registered and
   measured as `X-C / J-C` (same driver, same client, same machine).
 
-## Status
-
-Delivered on `main` (2026-11-19):
-
-- **Archive** — A1a…A7 plus the read-only `archive-tool-ro` (T1): catalog and
-  mark-file lifecycle (liveness claim, the previous process's error log,
-  `archive-mark.lnk`), control/recording/replay/replication sessions, segment
-  management, SHARED and DEDICATED runtimes, several recorders, and the
-  C++-only storage and read-backend switches (`deepmsg.archive.file.io.*`,
-  `deepmsg.archive.replay.io.*`). A6b (the io_uring write backend) stays on its
-  branch, unmerged: the pre-registered reading said it is slower.
-- **Cluster** — C1a…C9 plus the 18-command `cluster-tool` (T2): recording log,
-  node state and mark files, timer wheels, election, the consensus module and
-  its snapshots/recovery/termination, the service container and the business
-  ABI (`echo`, `basic-auction`, `noop`, `.so` plugins), the cluster client,
-  three-node catchup and leader change, mixed Java/C++ clusters, and cluster
-  backup — including a node started from a reference-written backup directory.
-- **Media** — the C driver as `deepmsg-media-driver`, plus a DPDK media
-  (`-DAXC_WITH_DPDK=ON`) of our own: the reference's DPDK media is closed.
-  Experimental, off by default.
-- **Bench** — the `x-c` / `j-c` / `x-j` archive arms, the stream/storage/read
-  grids and the DPDK paddock. Pre-registrations and readings live in
-  `docs/benchmarks.md` and the delivery records under
-  `/home/gavin/trader/analysis/cpp/records/`.
-
-Gate: `scripts/check.sh debug release debug-clang` — **1059/1059 cases per
-preset** (2026-11-19), plus clang-format, clang-tidy, the hot-path symbol audit,
-the dependency-direction and forbidden-symbol checks. Java interop cases
-(`ctest -L interop`) need a reference checkout; see `test/interop/README.md`.
-
-The plan, work packages and delivery records live **outside** this repository in
-`/home/gavin/trader/analysis/cpp/` (same rule as the Rust track).
-
 ## Benchmarks
 
 The 1.54.2 cluster and media readings are in the
@@ -94,6 +61,36 @@ Presets: `debug`, `release`, `dpdk`, `asan`, `tsan`, `release-pgo`, plus
 `-clang` variants (`debug-clang`, …). `release-pgo` generates profiles into
 `build/pgo`; `release-pgo-use` consumes them. `dpdk` and `asan` compile the
 DPDK media in (`libdpdk-dev` required); every other preset builds without it.
+
+### DPDK media
+
+The kernel-bypass media is off by default. Build it with the `dpdk` preset
+(Debug), or a Release tree for numbers:
+
+```sh
+cmake --preset dpdk
+cmake --build build/dpdk --parallel "$(nproc)"
+
+cmake -S . -B build/dpdk-release -DCMAKE_BUILD_TYPE=Release -DAXC_WITH_DPDK=ON
+cmake --build build/dpdk-release --parallel "$(nproc)"
+```
+
+Turn it on with `deepmsg.dpdk.enabled=true` or the reference's
+`aeron.udp.channel.transport.bindings.media=dpdk`; when it is on,
+`deepmsg.dpdk.ipv4.address` is required and `deepmsg.dpdk.eal.args` /
+`deepmsg.dpdk.port` name the port. A minimal properties file:
+
+```properties
+deepmsg.dpdk.enabled=true
+deepmsg.dpdk.eal.args=-a 0000:03:00.0
+deepmsg.dpdk.port=0000:03:00.0
+deepmsg.dpdk.ipv4.address=10.10.0.1/24
+```
+
+The driver prints `dpdk media on ...` when the port opens. Build variants,
+host setup (vfio, huge pages), the property table, threading modes and the v1
+limits are in [`src/core/media/dpdk/README.md`](src/core/media/dpdk/README.md);
+the byte-level contract is `docs/compat.md` §"DPDK media".
 
 ## Layout
 
