@@ -268,11 +268,92 @@ protected:
         {
             const std::string path = node_dir(i) + "/container.properties";
             write_container_properties(path, node_dir(i) + "/aeron", node_dir(i) + "/cluster");
-            auto spawned = ChildProcess::spawn(AXC_CONTAINER_BINARY, {path}, tracking_environment(tracking_file(i)),
-                                               node_dir(i) + "/container.log");
-            ASSERT_TRUE(spawned) << spawned.error().message.view();
-            containers_[i] = std::make_unique<ChildProcess>(std::move(*spawned));
+            spawn_container(i);
         }
+        // Spawn every container first, then wait for each: the member's CM
+        // blocks in `recoverFromSnapshotAndLog`'s service-ack loop until its
+        // container prints STARTED and acks, so a serial wait would only add
+        // one CM recovery per member (`three_node_rig`'s restart rule).
+        for (int i = 0; i < MEMBERS; ++i)
+        {
+            await_container_started(i);
+        }
+    }
+
+    void spawn_container(int index)
+    {
+        // `>` truncates, but the parent can poll the log before the child opens
+        // it; a respawn must not see the previous attempt's STARTED line.
+        std::error_code error;
+        std::filesystem::remove(node_dir(index) + "/container.log", error);
+        auto spawned =
+            ChildProcess::spawn(AXC_CONTAINER_BINARY, {node_dir(index) + "/container.properties"},
+                                tracking_environment(tracking_file(index)), node_dir(index) + "/container.log");
+        ASSERT_TRUE(spawned) << spawned.error().message.view();
+        containers_[index] = std::make_unique<ChildProcess>(std::move(*spawned));
+    }
+
+    [[nodiscard]] std::string container_log(int index) const
+    {
+        return tracking_dump(node_dir(index) + "/container.log");
+    }
+
+    /// Drives a spawned container to `STARTED serviceId=`, respawning it when
+    /// it exits or stops making progress (`three_node_rig::await_container_started`,
+    /// 2026-11-18). The reference container sends its start-up `ServiceAck`
+    /// once, and `ConsensusModuleProxy.checkResult` turns an offer on a
+    /// not-yet-connected publication into a fatal `ClusterException`; its node
+    /// then waits in the no-timeout service-ack loop and never reaches ACTIVE
+    /// (`publication is not connected` in the container log, empty node log).
+    void await_container_started(int index)
+    {
+        constexpr int MAX_ATTEMPTS = 20;
+        constexpr auto START_TIMEOUT = std::chrono::seconds(15);
+        const auto node_gone = [this, index]() { return nullptr == nodes_[index] || !nodes_[index]->running(); };
+        for (int attempt = 0; attempt < MAX_ATTEMPTS; ++attempt)
+        {
+            if (node_gone())
+            {
+                return;
+            }
+            if (!containers_[index])
+            {
+                spawn_container(index);
+            }
+
+            const auto deadline = std::chrono::steady_clock::now() + START_TIMEOUT;
+            bool started = false;
+            while (std::chrono::steady_clock::now() < deadline)
+            {
+                if (container_log(index).find("STARTED serviceId=") != std::string::npos)
+                {
+                    started = true;
+                    break;
+                }
+                if (!containers_[index]->running() || node_gone())
+                {
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            if (started)
+            {
+                return;
+            }
+            if (containers_[index]->running())
+            {
+                containers_[index]->terminate(std::chrono::seconds(1));
+            }
+            containers_[index].reset();
+            if (node_gone())
+            {
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        }
+        FAIL() << "node " << index << " container did not start in " << MAX_ATTEMPTS
+               << " attempts; container log: " << container_log(index)
+               << " node log: " << tracking_dump(node_dir(index) + "/node.log");
     }
 
     /// The container's properties. The tracking service is the stateful
